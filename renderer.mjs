@@ -454,7 +454,7 @@ export function renderHtml(instanceId) {
   var stream = null, recog = null;
   var live = false, busy = false, speakMuted = false, capturing = false, state = "idle";
   var audioCtx = null, analyser = null, levelRAF = 0;
-  var pendingFinal = "", silenceTimer = 0;
+  var pendingFinal = "", pendingInterim = "", silenceTimer = 0;
   var stopToReady = false;     // set by ⏹ Stop so a cancelled turn rests at "ready"
   var autoListen = true;       // conversational: return to listening after each reply
   // Listening is manual to start: you open each turn yourself (orb / mic / Space),
@@ -654,6 +654,7 @@ export function renderHtml(instanceId) {
     if (state !== "listening") return;
     finalText = finalText || ""; interim = interim || "";
     if (finalText.trim()) pendingFinal += " " + finalText.trim();
+    pendingInterim = interim.trim();
     // Committed words render solid; the live (interim) tail renders dimmed, updating in real time.
     var solid = escapeHtml(pendingFinal.trim());
     var tail = escapeHtml(interim.trim());
@@ -694,15 +695,49 @@ export function renderHtml(instanceId) {
   function sendCaptured() {
     if (state !== "listening") return;
     clearTimeout(silenceTimer);
-    var text = pendingFinal.trim(); pendingFinal = "";
+    // Local speech commits its words late, often after the silence timer, so words
+    // still marked interim are part of what you said and are sent too.
+    var text = (pendingFinal + " " + pendingInterim).trim(); pendingFinal = ""; pendingInterim = "";
     stopCapture();
     if (text) sendTurn(text); else goReady();
   }
 
-  // ---- speech recognition (Web Speech) ----
+  // ---- speech recognition (Web Speech, on this computer only) ----
+  // Audio must never go to the browser maker's servers. Every recognizer asks for
+  // local processing, and Vox refuses to listen when that is not available.
+  var SPEECH_LANG = navigator.language || "en-US";
+  var localReady = false, localPending = null;
+  var HINT = el.hint.innerHTML;
+  function prepareLocal() {
+    if (localReady) return Promise.resolve();
+    if (localPending) return localPending;
+    localPending = (async function () {
+      if (!SR || !("processLocally" in SR.prototype) || !SR.available || !SR.install) {
+        throw new Error("this browser can't transcribe on your computer");
+      }
+      var want = { langs: [SPEECH_LANG], processLocally: true };
+      var have = await SR.available(want);
+      if (have === "unavailable") throw new Error("no local speech support for " + SPEECH_LANG);
+      if (have !== "available") {
+        // Chrome only starts the download after a click or key press in the page.
+        if (navigator.userActivation && !navigator.userActivation.hasBeenActive) {
+          throw new Error("tap the orb once to download local speech for " + SPEECH_LANG);
+        }
+        setState(state, "Downloading local speech for " + SPEECH_LANG + "…");
+        await Promise.race([SR.install(want), new Promise(function (_, no) {
+          setTimeout(function () { no(new Error("the local speech download took too long")); }, 180000);
+        })]);
+        if (await SR.available(want) !== "available") throw new Error("the local speech download failed");
+      }
+      localReady = true;
+    })().finally(function () { localPending = null; });
+    return localPending;
+  }
   function buildRecognition() {
-    if (!SR) return null;
-    var r = new SR(); r.continuous = true; r.interimResults = true; r.lang = navigator.language || "en-US";
+    if (!SR || !localReady) return null;
+    var r = new SR(); r.continuous = true; r.interimResults = true; r.lang = SPEECH_LANG;
+    r.processLocally = true;
+    if (r.processLocally !== true) return null;
     r.onresult = function (ev) {
       var interim = "", finalText = "";
       for (var i = ev.resultIndex; i < ev.results.length; i++) {
@@ -735,7 +770,7 @@ export function renderHtml(instanceId) {
   // is captured or sent until you start the next turn yourself.
   function goReady() {
     busy = false; stopCapture();
-    clearTimeout(silenceTimer); pendingFinal = "";
+    clearTimeout(silenceTimer); pendingFinal = ""; pendingInterim = "";
     if (live) { setState("ready"); caption(""); } else setState("idle");
   }
   // Begin a manual listening turn (orb tap, mic button, Space, or auto after a reply).
@@ -743,37 +778,107 @@ export function renderHtml(instanceId) {
   // so you have all the time you need to begin speaking.
   function startListening() {
     if (!live || busy || state === "listening" || state === "thinking" || state === "speaking") return;
-    pendingFinal = ""; caption("");
+    pendingFinal = ""; pendingInterim = ""; caption("");
     if (!startCapture()) { setState("ready", "Speech recognition unavailable in this browser"); return; }
     setState("listening");
   }
 
   // ---- TTS queue (ordered, with barge-in) ----
-  // Sentences are enqueued as they stream in and spoken back-to-back, so the agent
-  // starts talking before the full reply has arrived.
+  // Sentences are enqueued as they stream in and synthesized by local Kokoro.
+  // Keep one sentence ahead ready so synthesis overlaps the current playback.
   var speakQueue = [];
   var speaking = false;
   var speakDoneResolve = null;
+  var currentAudio = null, currentAudioUrl = null, currentSpeech = null;
   function settleSpeakDone() { if (speakDoneResolve && !speaking && !speakQueue.length) { var r = speakDoneResolve; speakDoneResolve = null; r(); } }
+  function synthesizeSpeech(item) {
+    if (!item.promise) {
+      item.promise = fetch("/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: item.text }),
+        signal: item.controller.signal,
+      }).then(function (response) {
+        if (!response.ok) {
+          return response.text().then(function (detail) {
+            throw new Error(detail || "Kokoro TTS request failed (" + response.status + ")");
+          });
+        }
+        return response.blob();
+      }).then(function (blob) {
+        return { blob: blob };
+      }, function (error) {
+        return { error: error };
+      });
+    }
+    return item.promise;
+  }
+  function prefetchNextSpeech() {
+    if (speakQueue.length) synthesizeSpeech(speakQueue[0]);
+  }
   function enqueueSpeak(text) {
     text = (text || "").trim();
-    if (speakMuted || !text || !window.speechSynthesis) return;
-    speakQueue.push(text);
+    if (speakMuted || !text) return;
+    speakQueue.push({ text: text, controller: new AbortController(), promise: null });
     if (!speaking) playNext();
+    else if (currentAudio && speakQueue.length === 1) prefetchNextSpeech();
+  }
+  function clearCurrentAudio() {
+    if (currentAudio) {
+      currentAudio.onended = null;
+      currentAudio.onerror = null;
+      currentAudio.pause();
+      currentAudio.src = "";
+      currentAudio.load();
+      currentAudio = null;
+    }
+    if (currentAudioUrl) {
+      URL.revokeObjectURL(currentAudioUrl);
+      currentAudioUrl = null;
+    }
+  }
+  function speechFailed(error) {
+    console.error("Vox Kokoro TTS failed:", error);
+    if (currentSpeech) currentSpeech.controller.abort();
+    currentSpeech = null;
+    speakQueue.forEach(function (item) { item.controller.abort(); });
+    speakQueue.length = 0;
+    speaking = false;
+    clearCurrentAudio();
+    toast("Kokoro speech unavailable — check the local TTS service");
+    settleSpeakDone();
   }
   function playNext() {
     if (!speakQueue.length) { speaking = false; settleSpeakDone(); return; }
     speaking = true;
-    var text = speakQueue.shift();
-    try {
-      var u = new SpeechSynthesisUtterance(text); u.rate = 1.02; u.pitch = 1.0;
-      u.onend = playNext; u.onerror = playNext;
-      window.speechSynthesis.speak(u);
-    } catch (e) { playNext(); }
+    var item = speakQueue.shift();
+    currentSpeech = item;
+    synthesizeSpeech(item).then(function (result) {
+      if (item.controller.signal.aborted || !speaking) return;
+      if (result.error) { speechFailed(result.error); return; }
+      currentAudioUrl = URL.createObjectURL(result.blob);
+      currentAudio = new Audio(currentAudioUrl);
+      var settled = false;
+      function finish(error) {
+        if (settled) return;
+        settled = true;
+        if (currentSpeech === item) currentSpeech = null;
+        clearCurrentAudio();
+        if (error) { speechFailed(error); return; }
+        playNext();
+      }
+      currentAudio.onended = function () { finish(); };
+      currentAudio.onerror = function () { finish(new Error("Kokoro audio playback failed")); };
+      var playback = currentAudio.play();
+      prefetchNextSpeech();
+      if (playback && playback.catch) playback.catch(finish);
+    });
   }
   function stopSpeaking() {
+    speakQueue.forEach(function (item) { item.controller.abort(); });
     speakQueue.length = 0; speaking = false;
-    try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (e) {}
+    if (currentSpeech) { currentSpeech.controller.abort(); currentSpeech = null; }
+    clearCurrentAudio();
     settleSpeakDone();
   }
   function waitForSpeech() {
@@ -807,7 +912,7 @@ export function renderHtml(instanceId) {
 
   // barge-in / interrupt: stop talking AND cut the in-flight turn short
   var activeCtrl = null;
-  function bargeCancel() { if (activeCtrl) { try { activeCtrl.abort(); } catch (e) {} } stopSpeaking(); stopListenSpeech(); pendingFinal = ""; clearTimeout(silenceTimer); stopCountdown(); }
+  function bargeCancel() { if (activeCtrl) { try { activeCtrl.abort(); } catch (e) {} } stopSpeaking(); stopListenSpeech(); pendingFinal = ""; pendingInterim = ""; clearTimeout(silenceTimer); stopCountdown(); }
 
   // ---- turn round-trip (streaming) ----
   async function sendTurn(text) {
@@ -891,6 +996,15 @@ export function renderHtml(instanceId) {
       el.hint.textContent = "Speech recognition isn't available here — open Vox in Chrome or Edge.";
       return;
     }
+    try { await prepareLocal(); }
+    catch (e) {
+      live = false; stopMic();
+      setState("idle", "Local speech unavailable");
+      el.hint.textContent = "Vox is not listening: " + (e && e.message || e) + ".";
+      return;
+    }
+    el.hint.innerHTML = HINT;
+    if (!live) return;
     recog = buildRecognition();
     setState("ready");
   }
@@ -1076,7 +1190,7 @@ export function renderHtml(instanceId) {
     el.spk.innerHTML = speakMuted ? "&#x1F507;" : "&#x1F50A;";
     el.spk.setAttribute("data-tip", speakMuted ? "Unmute voice" : "Mute voice");
     el.spk.setAttribute("aria-label", speakMuted ? "Unmute voice" : "Mute voice");
-    if (speakMuted && window.speechSynthesis) window.speechSynthesis.cancel();
+    if (speakMuted) stopSpeaking();
   });
 
   // Clear interrupt / barge-in: stop the reply and cut the in-flight turn.

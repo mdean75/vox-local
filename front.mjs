@@ -1,5 +1,5 @@
 import http from "node:http";
-import { PUBLIC_PORT } from "./config.mjs";
+import { KOKORO_TTS_URL, KOKORO_TTS_VOICE, PUBLIC_PORT } from "./config.mjs";
 import { listen, readBody } from "./http-util.mjs";
 import * as registry from "./registry.mjs";
 import { readHistory } from "./store.mjs";
@@ -79,6 +79,44 @@ export async function ensureFront({ selfId, selfInternalPort, servePage, localTu
 
             if (req.method === "GET" && url.pathname === "/") {
                 servePage(res);
+                return;
+            }
+
+            if (req.method === "POST" && url.pathname === "/tts") {
+                const body = await readJson(req);
+                const text = typeof body.text === "string" ? body.text.trim() : "";
+                if (!text) {
+                    sendJson(res, 400, { error: "text is required" });
+                    return;
+                }
+
+                const upstream = http.request(
+                    new URL(KOKORO_TTS_URL),
+                    {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                    },
+                    (upstreamRes) => {
+                        res.writeHead(upstreamRes.statusCode ?? 502, {
+                            "Content-Type": upstreamRes.headers["content-type"] || "application/octet-stream",
+                            "Cache-Control": "no-store",
+                        });
+                        upstreamRes.pipe(res);
+                    },
+                );
+                upstream.on("error", (err) => {
+                    if (!res.headersSent) sendJson(res, 502, { error: `Kokoro TTS unavailable: ${err.message}` });
+                    else res.destroy(err);
+                });
+                res.on("close", () => upstream.destroy());
+                upstream.end(
+                    JSON.stringify({
+                        model: "tts-1",
+                        input: text,
+                        voice: KOKORO_TTS_VOICE,
+                        response_format: "wav",
+                    }),
+                );
                 return;
             }
 
