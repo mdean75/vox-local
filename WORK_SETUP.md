@@ -54,6 +54,7 @@ keep Copilot's approval prompts on.
 | You see | Likely cause |
 |---|---|
 | `/vox` isn't recognized | Extensions are off or blocked, or Copilot needs a restart |
+| Vox can't hear you, or the microphone is blocked (Mac) | Chrome has no microphone access. Turn on **Google Chrome** in **System Settings > Privacy & Security > Microphone**, then quit and reopen Chrome. *(To do: add the exact messages.)* |
 | "the local speech download failed" | The network or a Chrome policy blocks the download |
 | "Kokoro speech unavailable" | The container isn't running, or is still starting |
 
