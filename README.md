@@ -68,6 +68,9 @@ like `/vox` stay CLI-only.
 
 ---
 
+> **This is a modified copy with local speech.** Follow [WORK_SETUP.md](WORK_SETUP.md).
+> The installers below fetch the original Vox, which uses online speech.
+
 ## Quick start
 
 Requires the **GitHub Copilot CLI** — the
